@@ -11,9 +11,10 @@ jobs:
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0 -Force
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 0 -Force
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "SecurityLayer" -Value 0 -Force
-          netsh advfirewall firewall delete rule name="RDP-Tailscale"
-          netsh advfirewall firewall add rule name="RDP-Tailscale" dir=in action=allow protocol=TCP localport=3389
-          netsh advfirewall firewall add rule name="Apache-8888" dir=in action=allow protocol=TCP localport=8888
+          netsh advfirewall firewall delete rule name="RDP-Tailscale" | Out-Null
+          netsh advfirewall firewall add rule name="RDP-Tailscale" dir=in action=allow protocol=TCP localport=3389 | Out-Null
+          netsh advfirewall firewall delete rule name="Apache-8888" | Out-Null
+          netsh advfirewall firewall add rule name="Apache-8888" dir=in action=allow protocol=TCP localport=8888 | Out-Null
           Restart-Service -Name TermService -Force
 
       - name: Create RDP User with Static Password
@@ -25,8 +26,8 @@ jobs:
               New-LocalUser -Name "TOOLBOXLAP" -Password $securePass -AccountNeverExpires
           }
 
-          Add-LocalGroupMember -Group "Administrators" -Member "TOOLBOXLAP"
-          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "TOOLBOXLAP"
+          Add-LocalGroupMember -Group "Administrators" -Member "TOOLBOXLAP" -ErrorAction SilentlyContinue
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "TOOLBOXLAP" -ErrorAction SilentlyContinue
 
           echo "RDP_CREDS=User: TOOLBOXLAP | Password: $password" >> $env:GITHUB_ENV
 
@@ -35,77 +36,111 @@ jobs:
               exit 1
           }
 
-      - name: Install and Start XAMPP (Apache on Port 8888)
+      - name: Install XAMPP (Apache on 8888, PHP tuned for big downloads)
         run: |
+          $ErrorActionPreference = "Stop"
           $xamppDir = "C:\xampp"
           $installerPath = "$env:TEMP\xampp-installer.exe"
-          $xamppUrl = "https://sourceforge.net/projects/xampp/files/XAMPP%20Windows/8.2.12/xampp-windows-x64-8.2.12-0-VS16-installer.exe/download"
 
-          Write-Host "Downloading XAMPP..."
-          & curl.exe -s -L -A "Mozilla/5.0" "$xamppUrl" -o "$installerPath"
+          $urls = @(
+            "https://www.apachefriends.org/xampp-files/8.2.12/xampp-windows-x64-8.2.12-0-VS16-installer.exe",
+            "https://sourceforge.net/projects/xampp/files/XAMPP%20Windows/8.2.12/xampp-windows-x64-8.2.12-0-VS16-installer.exe/download"
+          )
 
-          $fileValid = $false
-          if ((Test-Path $installerPath) -and ((Get-Item $installerPath).Length -gt 50MB)) {
-              $sig = Get-Content -Path $installerPath -Encoding Byte -TotalCount 2
-              if ($sig[0] -eq 0x4D -and $sig[1] -eq 0x5A) {
-                  $fileValid = $true
+          $installed = $false
+          foreach ($u in $urls) {
+            try {
+              Write-Host "Downloading XAMPP from $u"
+              & curl.exe -s -L -A "Mozilla/5.0" "$u" -o "$installerPath"
+              if (-not (Test-Path $installerPath)) { continue }
+              if ((Get-Item $installerPath).Length -lt 50MB) { continue }
+
+              # PowerShell 7 has no -Encoding Byte; read the two signature bytes directly.
+              $fs = [System.IO.File]::OpenRead($installerPath)
+              $sig = New-Object byte[] 2
+              $null = $fs.Read($sig, 0, 2)
+              $fs.Close()
+              if ($sig[0] -ne 0x4D -or $sig[1] -ne 0x5A) {
+                Write-Host "Not a Windows executable; trying the next mirror"
+                continue
               }
-          }
 
-          if ($fileValid) {
               Write-Host "Installing XAMPP silently..."
-              Start-Process -FilePath $installerPath -ArgumentList "--mode unattended --unattendedmodeui none --prefix `"$xamppDir`"" -Wait
-              Remove-Item $installerPath -Force -ErrorAction SilentlyContinue
-          } else {
-              Write-Warning "Downloaded file invalid or incomplete; falling back to winget..."
-              Remove-Item $installerPath -Force -ErrorAction SilentlyContinue
+              Start-Process -FilePath $installerPath -ArgumentList "--mode","unattended","--unattendedmodeui","none","--prefix",$xamppDir -Wait
+              $installed = True
+              break
+            } catch {
+              Write-Host "Attempt failed: $($_.Exception.Message)"
+            }
+          }
+          Remove-Item $installerPath -Force -ErrorAction SilentlyContinue
+
+          if (-not $installed -and -not (Test-Path "$xamppDir\apache\bin\httpd.exe")) {
+              Write-Warning "Installer route failed; trying winget"
               winget install -e --id ApacheFriends.Xampp.8.2 --accept-source-agreements --accept-package-agreements --silent
           }
 
-          $httpdConf = "$xamppDir\apache\conf\httpd.conf"
-          if (-not (Test-Path $httpdConf)) {
-              Write-Error "httpd.conf not found at $httpdConf"
+          if (-not (Test-Path "$xamppDir\apache\bin\httpd.exe")) {
+              Write-Error "XAMPP is not installed"
               exit 1
           }
 
-          Write-Host "Configuring Apache to listen on port 8888..."
-          (Get-Content $httpdConf) `
-              -replace '(?m)^Listen\s+80\b', 'Listen 8888' `
-              -replace '(?m)^ServerName\s+localhost:80\b', 'ServerName localhost:8888' |
-              Set-Content $httpdConf
+          # Apache on 8888, SSL on 8443 so nothing clashes
+          $conf = "$xamppDir\apache\conf\httpd.conf"
+          $text = Get-Content $conf -Raw
+          $text = [regex]::Replace($text, "(?m)^\s*Listen\s+80\b", "Listen 8888")
+          $text = [regex]::Replace($text, "(?m)^\s*ServerName\s+localhost:80\b", "ServerName localhost:8888")
+          Set-Content -Path $conf -Value $text -Encoding ASCII
 
-          $sslConf = "$xamppDir\apache\conf\extra\httpd-ssl.conf"
-          if (Test-Path $sslConf) {
-              (Get-Content $sslConf) `
-                  -replace '(?m)^Listen\s+443\b', 'Listen 8443' |
-                  Set-Content $sslConf
+          $ssl = "$xamppDir\apache\conf\extra\httpd-ssl.conf"
+          if (Test-Path $ssl) {
+            $stext = Get-Content $ssl -Raw
+            $stext = [regex]::Replace($stext, "(?m)^\s*Listen\s+443\b", "Listen 8443")
+            Set-Content -Path $ssl -Value $stext -Encoding ASCII
           }
 
-          Write-Host "Starting Apache..."
-          Start-Process -FilePath "$xamppDir\apache\bin\httpd.exe" -WorkingDirectory "$xamppDir\apache\bin" -WindowStyle Hidden
+          # PHP: long downloads and 2 GB files
+          $ini = "$xamppDir\php\php.ini"
+          if (Test-Path $ini) {
+            $php = Get-Content $ini -Raw
+            $php = [regex]::Replace($php, "(?m)^\s*max_execution_time\s*=.*$", "max_execution_time=0")
+            $php = [regex]::Replace($php, "(?m)^\s*max_input_time\s*=.*$", "max_input_time=-1")
+            $php = [regex]::Replace($php, "(?m)^\s*memory_limit\s*=.*$", "memory_limit=2048M")
+            $php = [regex]::Replace($php, "(?m)^\s*post_max_size\s*=.*$", "post_max_size=2048M")
+            $php = [regex]::Replace($php, "(?m)^\s*upload_max_filesize\s*=.*$", "upload_max_filesize=2048M")
+            $php = [regex]::Replace($php, "(?m)^\s*output_buffering\s*=.*$", "output_buffering=Off")
+            Set-Content -Path $ini -Value $php -Encoding ASCII
+          }
 
-          Start-Sleep -Seconds 3
-          $apacheCheck = Test-NetConnection -ComputerName "127.0.0.1" -Port 8888
-          if ($apacheCheck.TcpTestSucceeded) {
-              Write-Host "Apache is up and listening on port 8888!"
-          } else {
-              Write-Warning "Apache did not respond on port 8888 immediately; check $xamppDir\apache\logs\error.log"
+          # Apache as a Windows service: it survives the session and starts with Windows
+          & "$xamppDir\apache\bin\httpd.exe" -k install -n "ApacheXAMPP"
+          Set-Service -Name "ApacheXAMPP" -StartupType Automatic
+          Start-Service -Name "ApacheXAMPP"
+          Start-Sleep -Seconds 4
+
+          # The control panel writes this file; give it permission so it never says Access denied
+          if (Test-Path "$xamppDir\xampp-control.ini") {
+            attrib -r "$xamppDir\xampp-control.ini"
+            icacls "$xamppDir\xampp-control.ini" /grant "*S-1-1-0:(F)" | Out-Null
           }
 
       - name: Configure Auto-Launch on RDP Login
         run: |
           $startupDir = "C:\Users\TOOLBOXLAP\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup"
           New-Item -ItemType Directory -Path $startupDir -Force | Out-Null
-          $launchScript = @' 
-          @echo off 
-          tasklist /FI "IMAGENAME eq httpd.exe" 2>NUL | find /I /N "httpd.exe">NUL 
-          if "%ERRORLEVEL%"=="1" (start "" /B "C:\xampp\apache\bin\httpd.exe")
-          if exist "C:\Program Files\Google\Chrome\Application\chrome.exe" (start "" "C:\Program Files\Google\Chrome\Application\chrome.exe" --new-window "https://web.telegram.org/k/") 
-          else if exist "C:\Program Files (x86)\Google\Chrome\Application\chrome.exe" (start "" "C:\Program Files (x86)\Google\Chrome\Application\chrome.exe" --new-window "https://web.telegram.org/k/")
-          '@
-          $batPath = "$startupDir\launch_workspace.bat"
-          Set-Content -Path $batPath -Value $launchScript -Encoding ASCII
-          Write-Host "Startup script created at $batPath"
+
+          $lines = @(
+            '@echo off',
+            'sc query ApacheXAMPP | find /i "RUNNING" >nul || net start ApacheXAMPP >nul 2>&1',
+            'start "" "C:\xampp\xampp-control.exe"',
+            'if exist "C:\Program Files\Google\Chrome\Application\chrome.exe" (',
+            '  start "" "C:\Program Files\Google\Chrome\Application\chrome.exe" --new-window "http://localhost:8888/" "https://web.telegram.org/k/"',
+            ') else if exist "C:\Program Files (x86)\Google\Chrome\Application\chrome.exe" (',
+            '  start "" "C:\Program Files (x86)\Google\Chrome\Application\chrome.exe" --new-window "http://localhost:8888/" "https://web.telegram.org/k/"',
+            ')'
+          )
+          Set-Content -Path "$startupDir\launch_workspace.bat" -Value $lines -Encoding ASCII
+          Write-Host "Startup script written."
 
       - name: Install Tailscale
         run: |
@@ -132,9 +167,28 @@ jobs:
           }
           echo "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
 
-      - name: Verify RDP Accessibility
+      - name: Verify RDP, Apache and PHP
         run: |
-          Write-Host "Tailscale IP: $env:TAILSCALE_IP"
+          $ok = $false
+          foreach ($i in 1..6) {
+            try {
+              $r = Invoke-WebRequest -Uri "http://127.0.0.1:8888/" -UseBasicParsing -TimeoutSec 20
+              Write-Host "Apache answered HTTP $($r.StatusCode) on 8888"
+              $ok = $true
+              break
+            } catch {
+              Start-Sleep -Seconds 5
+            }
+          }
+          if (-not $ok) {
+            Get-Content "C:\xampp\apache\logs\error.log" -Tail 40 -ErrorAction SilentlyContinue
+            Write-Error "Apache is not answering on 8888"
+            exit 1
+          }
+
+          & "C:\xampp\php\php.exe" -v
+          & "C:\xampp\php\php.exe" -r "echo 'php limits: ' . ini_get('memory_limit') . ' / exec ' . ini_get('max_execution_time') . PHP_EOL;"
+
           $testResult = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389
           if (-not $testResult.TcpTestSucceeded) {
               Write-Error "TCP connection to RDP port 3389 failed"
@@ -148,10 +202,10 @@ jobs:
           Write-Host "RDP Address: $env:TAILSCALE_IP"
           Write-Host "Username: TOOLBOXLAP"
           Write-Host "Password: admin@123"
-          Write-Host "Apache URL: http://localhost:8888"
-          Write-Host "Telegram Web: https://web.telegram.org/k/"
+          Write-Host "PHP server: http://$env:TAILSCALE_IP`:8888/   (htdocs: C:\xampp\htdocs)"
           Write-Host "==============================`n"
           while ($true) {
-              Write-Host "[$(Get-Date)] RDP, Apache (8888) & Startup Ready - Use Ctrl+C in workflow to terminate"
+              $svc = (Get-Service -Name "ApacheXAMPP" -ErrorAction SilentlyContinue).Status
+              Write-Host "[$(Get-Date)] Apache: $svc - ready - Use Ctrl+C in workflow to terminate"
               Start-Sleep -Seconds 300
           }
