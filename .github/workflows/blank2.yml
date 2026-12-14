@@ -1,0 +1,149 @@
+name: RDP
+on:
+  workflow_dispatch:
+jobs:
+  secure-rdp:
+    runs-on: windows-latest
+    timeout-minutes: 262800
+    steps:
+      - name: Configure Core RDP Settings
+        run: |
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "SecurityLayer" -Value 0 -Force
+          netsh advfirewall firewall delete rule name="RDP-Tailscale"
+          netsh advfirewall firewall add rule name="RDP-Tailscale" dir=in action=allow protocol=TCP localport=3389
+          netsh advfirewall firewall add rule name="Apache-8888" dir=in action=allow protocol=TCP localport=8888
+          Restart-Service -Name TermService -Force
+
+      - name: Create RDP User with Static Password
+        run: |
+          $password = "admin@123"
+          $securePass = ConvertTo-SecureString $password -AsPlainText -Force
+
+          if (-not (Get-LocalUser -Name "TOOLBOXLAP" -ErrorAction SilentlyContinue)) {
+              New-LocalUser -Name "TOOLBOXLAP" -Password $securePass -AccountNeverExpires
+          }
+
+          Add-LocalGroupMember -Group "Administrators" -Member "TOOLBOXLAP"
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "TOOLBOXLAP"
+
+          echo "RDP_CREDS=User: TOOLBOXLAP | Password: $password" >> $env:GITHUB_ENV
+
+          if (-not (Get-LocalUser -Name "TOOLBOXLAP")) {
+              Write-Error "User creation failed"
+              exit 1
+          }
+
+      - name: Install and Start XAMPP (Apache on Port 8888)
+        run: |
+          $xamppUrl = "https://sourceforge.net/projects/xampp/files/XAMPP%20Windows/8.2.12/xampp-windows-x64-8.2.12-0-VS16-installer.exe/download"
+          $installerPath = "$env:TEMP\xampp-installer.exe"
+          $xamppDir = "C:\xampp"
+
+          Write-Host "Downloading XAMPP..."
+          Invoke-WebRequest -Uri $xamppUrl -OutFile $installerPath -UseBasicParsing
+
+          Write-Host "Installing XAMPP silently..."
+          Start-Process -FilePath $installerPath -ArgumentList "--mode unattended --unattendedmodeui none --prefix `"$xamppDir`"" -Wait
+          Remove-Item $installerPath -Force -ErrorAction SilentlyContinue
+
+          $httpdConf = "$xamppDir\apache\conf\httpd.conf"
+          if (-not (Test-Path $httpdConf)) {
+              Write-Error "httpd.conf not found at $httpdConf"
+              exit 1
+          }
+
+          Write-Host "Configuring Apache to listen on port 8888..."
+          (Get-Content $httpdConf) `
+              -replace '(?m)^Listen\s+80\b', 'Listen 8888' `
+              -replace '(?m)^ServerName\s+localhost:80\b', 'ServerName localhost:8888' |
+              Set-Content $httpdConf
+
+          $sslConf = "$xamppDir\apache\conf\extra\httpd-ssl.conf"
+          if (Test-Path $sslConf) {
+              (Get-Content $sslConf) `
+                  -replace '(?m)^Listen\s+443\b', 'Listen 8443' |
+                  Set-Content $sslConf
+          }
+
+          Write-Host "Starting Apache..."
+          Start-Process -FilePath "$xamppDir\apache\bin\httpd.exe" -WorkingDirectory "$xamppDir\apache\bin" -WindowStyle Hidden
+
+          Start-Sleep -Seconds 3
+          $apacheCheck = Test-NetConnection -ComputerName "127.0.0.1" -Port 8888
+          if ($apacheCheck.TcpTestSucceeded) {
+              Write-Host "Apache is up and listening on port 8888!"
+          } else {
+              Write-Warning "Apache did not respond on port 8888 immediately; check $xamppDir\apache\logs\error.log"
+          }
+
+      - name: Configure Auto-Launch on RDP Login
+        run: |
+          $startupDir = "C:\Users\TOOLBOXLAP\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup"
+          New-Item -ItemType Directory -Path $startupDir -Force | Out-Null
+
+          $launchScript = @'
+@echo off
+tasklist /FI "IMAGENAME eq httpd.exe" 2>NUL | find /I /N "httpd.exe">NUL
+if "%ERRORLEVEL%"=="1" (
+    start "" /B "C:\xampp\apache\bin\httpd.exe"
+)
+if exist "C:\Program Files\Google\Chrome\Application\chrome.exe" (
+    start "" "C:\Program Files\Google\Chrome\Application\chrome.exe" --new-window "https://web.telegram.org/k/"
+) else if exist "C:\Program Files (x86)\Google\Chrome\Application\chrome.exe" (
+    start "" "C:\Program Files (x86)\Google\Chrome\Application\chrome.exe" --new-window "https://web.telegram.org/k/"
+)
+'@
+          $batPath = "$startupDir\launch_workspace.bat"
+          Set-Content -Path $batPath -Value $launchScript -Encoding ASCII
+          Write-Host "Startup script created at $batPath"
+
+      - name: Install Tailscale
+        run: |
+          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
+          $installerPath = "$env:TEMP\tailscale.msi"
+
+          Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
+          Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
+          Remove-Item $installerPath -Force
+
+      - name: Establish Tailscale Connection
+        run: |
+          & "$env:ProgramFiles\Tailscale\tailscale.exe" up --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} --hostname=gh-runner-$env:GITHUB_RUN_ID
+          $tsIP = $null
+          $retries = 0
+          while (-not $tsIP -and $retries -lt 10) {
+              $tsIP = & "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4
+              Start-Sleep -Seconds 5
+              $retries++
+          }
+          if (-not $tsIP) {
+              Write-Error "Tailscale IP not assigned. Exiting."
+              exit 1
+          }
+          echo "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
+
+      - name: Verify RDP Accessibility
+        run: |
+          Write-Host "Tailscale IP: $env:TAILSCALE_IP"
+          $testResult = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389
+          if (-not $testResult.TcpTestSucceeded) {
+              Write-Error "TCP connection to RDP port 3389 failed"
+              exit 1
+          }
+          Write-Host "TCP connectivity successful!"
+
+      - name: Maintain Connection
+        run: |
+          Write-Host "`n=== RDP & WORKSPACE ACCESS ==="
+          Write-Host "RDP Address: $env:TAILSCALE_IP"
+          Write-Host "Username: TOOLBOXLAP"
+          Write-Host "Password: admin@123"
+          Write-Host "Apache URL: http://localhost:8888"
+          Write-Host "Telegram Web: https://web.telegram.org/k/"
+          Write-Host "==============================`n"
+          while ($true) {
+              Write-Host "[$(Get-Date)] RDP, Apache (8888) & Startup Ready - Use Ctrl+C in workflow to terminate"
+              Start-Sleep -Seconds 300
+          }
