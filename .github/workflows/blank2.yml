@@ -1,4 +1,4 @@
-name: RDP
+name: RDP+XAMPP+Telegram
 on:
   workflow_dispatch:
 jobs:
