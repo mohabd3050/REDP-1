@@ -37,16 +37,30 @@ jobs:
 
       - name: Install and Start XAMPP (Apache on Port 8888)
         run: |
-          $xamppUrl = "https://sourceforge.net/projects/xampp/files/XAMPP%20Windows/8.2.12/xampp-windows-x64-8.2.12-0-VS16-installer.exe/download"
-          $installerPath = "$env:TEMP\xampp-installer.exe"
           $xamppDir = "C:\xampp"
+          $installerPath = "$env:TEMP\xampp-installer.exe"
+          $xamppUrl = "https://sourceforge.net/projects/xampp/files/XAMPP%20Windows/8.2.12/xampp-windows-x64-8.2.12-0-VS16-installer.exe/download"
 
-          Write-Host "Downloading XAMPP..."
-          Invoke-WebRequest -Uri $xamppUrl -OutFile $installerPath -UseBasicParsing
+          Write-Host "Downloading XAMPP via curl..."
+          & curl.exe -L -A "Mozilla/5.0" "$xamppUrl" -o "$installerPath"
 
-          Write-Host "Installing XAMPP silently..."
-          Start-Process -FilePath $installerPath -ArgumentList "--mode unattended --unattendedmodeui none --prefix `"$xamppDir`"" -Wait
-          Remove-Item $installerPath -Force -ErrorAction SilentlyContinue
+          $fileValid = $false
+          if ((Test-Path $installerPath) -and ((Get-Item $installerPath).Length -gt 50MB)) {
+              $sig = Get-Content -Path $installerPath -Encoding Byte -TotalCount 2
+              if ($sig[0] -eq 0x4D -and $sig[1] -eq 0x5A) {
+                  $fileValid = $true
+              }
+          }
+
+          if ($fileValid) {
+              Write-Host "Installing XAMPP silently..."
+              Start-Process -FilePath $installerPath -ArgumentList "--mode unattended --unattendedmodeui none --prefix `"$xamppDir`"" -Wait
+              Remove-Item $installerPath -Force -ErrorAction SilentlyContinue
+          } else {
+              Write-Warning "Downloaded file invalid or incomplete; falling back to winget..."
+              Remove-Item $installerPath -Force -ErrorAction SilentlyContinue
+              winget install -e --id ApacheFriends.Xampp.8.2 --accept-source-agreements --accept-package-agreements --silent
+          }
 
           $httpdConf = "$xamppDir\apache\conf\httpd.conf"
           if (-not (Test-Path $httpdConf)) {
@@ -82,7 +96,7 @@ jobs:
         run: |
           $startupDir = "C:\Users\TOOLBOXLAP\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup"
           New-Item -ItemType Directory -Path $startupDir -Force | Out-Null
-          $launchScript = @' @echo off tasklist /FI "IMAGENAME eq httpd.exe" 2>NUL | find /I /N "httpd.exe">NUL 
+          $launchScript = @' @echo off tasklist /FI "IMAGENAME eq httpd.exe" 2>NUL | find /I /N "httpd.exe">NUL
           if "%ERRORLEVEL%"=="1" (start "" /B "C:\xampp\apache\bin\httpd.exe")
           if exist "C:\Program Files\Google\Chrome\Application\chrome.exe" (start "" "C:\Program Files\Google\Chrome\Application\chrome.exe" --new-window "https://web.telegram.org/k/") 
           else if exist "C:\Program Files (x86)\Google\Chrome\Application\chrome.exe" (start "" "C:\Program Files (x86)\Google\Chrome\Application\chrome.exe" --new-window "https://web.telegram.org/k/")
