@@ -123,37 +123,39 @@ jobs:
 
       - name: Configure Auto-Launch on RDP Login
         run: |
-          # Two places, so it starts whatever way the session opens:
-          # the account's own Startup folder and the all-users Startup folder.
-          $startupDirs = @(
-            "C:\ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp",
-            "C:\Users\TOOLBOXLAP\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup"
-          )
+          # One script, run by Windows for any user who logs on, from three places:
+          # HKLM Run (all users), the all-users Startup folder, and a logon task.
+          $dir = "C:\pally"
+          New-Item -ItemType Directory -Path $dir -Force | Out-Null
 
-          # No parentheses around if-blocks: "Program Files (x86)" would close them early,
-          # which is why the old script silently did nothing.
           $bat = @(
             '@echo off',
-            'set "LOG=C:\xampp\startup-ran.log"',
-            'echo [%date% %time%] startup script running >> "%LOG%"',
+            'set "LOG=C:\pally\startup.log"',
+            'echo ==== [%date% %time%] user=%USERNAME% session=>> "%LOG%"',
+            'query session >> "%LOG%" 2>&1',
             'sc query ApacheXAMPP | find /i "RUNNING" >nul || net start ApacheXAMPP >> "%LOG%" 2>&1',
-            'start "" "C:\xampp\xampp-control.exe"',
+            'tasklist /FI "IMAGENAME eq xampp-control.exe" | find /i "xampp-control" >nul || start "" "C:\xampp\xampp-control.exe"',
             'set "B="',
             'if exist "C:\Program Files\Google\Chrome\Application\chrome.exe" set "B=C:\Program Files\Google\Chrome\Application\chrome.exe"',
             'if not defined B if exist "C:\Program Files (x86)\Google\Chrome\Application\chrome.exe" set "B=C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"',
-            'if defined B start "" "%B%" --new-window "http://localhost:8888/" "https://web.telegram.org/k/"',
-            'echo [%date% %time%] browser: %B% >> "%LOG%"'
+            'if defined B start "" "%B%" --user-data-dir="%LOCALAPPDATA%\PallyChrome" --no-first-run --new-window "http://localhost:8888/" "https://web.telegram.org/k/"',
+            'echo [%date% %time%] browser=%B% >> "%LOG%"'
           )
-          foreach ($dir in $startupDirs) {
-            New-Item -ItemType Directory -Path $dir -Force | Out-Null
-            Set-Content -Path (Join-Path $dir "launch_workspace.cmd") -Value $bat -Encoding ASCII
-          }
+          $cmdPath = Join-Path $dir "startup.cmd"
+          Set-Content -Path $cmdPath -Value $bat -Encoding ASCII
 
-          # Belt and braces: a logon scheduled task for TOOLBOXLAP (works even if Startup is skipped)
-          $taskCmd = "C:\ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp\launch_workspace.cmd"
-          schtasks /Create /TN "PallyStartup" /TR "cmd /c `"$taskCmd`"" /SC ONLOGON /RU "TOOLBOXLAP" /RP "admin@123" /RL HIGHEST /F | Out-Null
+          # 1) machine-wide Run key: Windows starts it for every user at logon
+          reg add "HKLM\Software\Microsoft\Windows\CurrentVersion\Run" /v PallyStartup /t REG_SZ /d "cmd /c \"$cmdPath\"" /f | Out-Null
 
-          Write-Host "Startup: panel and browser will open on login."
+          # 2) the all-users Startup folder
+          $startup = "C:\ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp"
+          New-Item -ItemType Directory -Path $startup -Force | Out-Null
+          Set-Content -Path (Join-Path $startup "launch_workspace.cmd") -Value "@echo off`r`ncall `"$cmdPath`"" -Encoding ASCII
+
+          # 3) a logon task for the RDP account, interactive so it shows on that desktop
+          schtasks /Create /TN "PallyStartup" /TR "cmd /c `"$cmdPath`"" /SC ONLOGON /RU "TOOLBOXLAP" /RP "admin@123" /RL LIMITED /IT /F | Out-Null
+
+          Write-Host "Startup: script at $cmdPath (HKLM Run + Startup folder + logon task)."
 
       - name: Install Tailscale
         run: |
