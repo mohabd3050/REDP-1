@@ -67,7 +67,7 @@ jobs:
 
               Write-Host "XAMPP: installing (silent, about a minute)..."
               Start-Process -FilePath $installerPath -ArgumentList "--mode","unattended","--unattendedmodeui","none","--prefix",$xamppDir -Wait
-              $installed = True
+              $installed = $true
               break
             } catch { }
           }
@@ -82,7 +82,6 @@ jobs:
               exit 1
           }
           Write-Host "XAMPP: configuring Apache on 8888 and PHP limits..."
-          # Apache on 8888, SSL on 8443 so nothing clashes
           $conf = "$xamppDir\apache\conf\httpd.conf"
           $text = Get-Content $conf -Raw
           $text = [regex]::Replace($text, "(?m)^\s*Listen\s+80\b", "Listen 8888")
@@ -124,20 +123,36 @@ jobs:
 
       - name: Configure Auto-Launch on RDP Login
         run: |
-          $startupDir = "C:\Users\TOOLBOXLAP\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup"
-          New-Item -ItemType Directory -Path $startupDir -Force | Out-Null
-
-          $lines = @(
-            '@echo off',
-            'sc query ApacheXAMPP | find /i "RUNNING" >nul || net start ApacheXAMPP >nul 2>&1',
-            'start "" "C:\xampp\xampp-control.exe"',
-            'if exist "C:\Program Files\Google\Chrome\Application\chrome.exe" (',
-            '  start "" "C:\Program Files\Google\Chrome\Application\chrome.exe" --new-window "http://localhost:8888/" "https://web.telegram.org/k/"',
-            ') else if exist "C:\Program Files (x86)\Google\Chrome\Application\chrome.exe" (',
-            '  start "" "C:\Program Files (x86)\Google\Chrome\Application\chrome.exe" --new-window "http://localhost:8888/" "https://web.telegram.org/k/"',
-            ')'
+          # Two places, so it starts whatever way the session opens:
+          # the account's own Startup folder and the all-users Startup folder.
+          $startupDirs = @(
+            "C:\ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp",
+            "C:\Users\TOOLBOXLAP\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup"
           )
-          Set-Content -Path "$startupDir\launch_workspace.bat" -Value $lines -Encoding ASCII
+
+          # No parentheses around if-blocks: "Program Files (x86)" would close them early,
+          # which is why the old script silently did nothing.
+          $bat = @(
+            '@echo off',
+            'set "LOG=C:\xampp\startup-ran.log"',
+            'echo [%date% %time%] startup script running >> "%LOG%"',
+            'sc query ApacheXAMPP | find /i "RUNNING" >nul || net start ApacheXAMPP >> "%LOG%" 2>&1',
+            'start "" "C:\xampp\xampp-control.exe"',
+            'set "B="',
+            'if exist "C:\Program Files\Google\Chrome\Application\chrome.exe" set "B=C:\Program Files\Google\Chrome\Application\chrome.exe"',
+            'if not defined B if exist "C:\Program Files (x86)\Google\Chrome\Application\chrome.exe" set "B=C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"',
+            'if defined B start "" "%B%" --new-window "http://localhost:8888/" "https://web.telegram.org/k/"',
+            'echo [%date% %time%] browser: %B% >> "%LOG%"'
+          )
+          foreach ($dir in $startupDirs) {
+            New-Item -ItemType Directory -Path $dir -Force | Out-Null
+            Set-Content -Path (Join-Path $dir "launch_workspace.cmd") -Value $bat -Encoding ASCII
+          }
+
+          # Belt and braces: a logon scheduled task for TOOLBOXLAP (works even if Startup is skipped)
+          $taskCmd = "C:\ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp\launch_workspace.cmd"
+          schtasks /Create /TN "PallyStartup" /TR "cmd /c `"$taskCmd`"" /SC ONLOGON /RU "TOOLBOXLAP" /RP "admin@123" /RL HIGHEST /F | Out-Null
+
           Write-Host "Startup: panel and browser will open on login."
 
       - name: Install Tailscale
